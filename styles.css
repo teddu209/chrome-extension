@@ -1,0 +1,15 @@
+/*
+ * RTF Prompt Structurer — Content Script Styles
+ *
+ * Minimal stylesheet loaded by the content script declaration.
+ * All Sparkle button styles are injected inside the Shadow DOM
+ * to guarantee full CSS isolation from host pages.
+ *
+ * This file only contains the wrapper positioning rule as a fallback.
+ */
+
+#rtf-sparkle-wrapper {
+  position: absolute !important;
+  z-index: 2147483647 !important;
+  pointer-events: none;
+}
