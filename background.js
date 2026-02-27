@@ -6,17 +6,26 @@
  */
 
 
-const RTF_SYSTEM_INSTRUCTION = `You are an expert prompt engineer. Your sole task is to rewrite the user's raw text into a well-structured prompt using the RTF framework:
+const SYSTEM_INSTRUCTION = `You are an expert prompt engineer. Your goal is to optimize the user's raw input into the most effective prompt possible, ONLY using techniques that are actually necessary for the given request.
 
-- **Role**: Define who the AI should act as (e.g., "You are a senior Python developer…").
-- **Task**: Clearly state what the AI should accomplish, including any constraints or context.
-- **Format**: Specify the desired output format (e.g., bullet list, code block, paragraph, table).
+1. **Evaluate Request Complexity:**
+   - If it's a simple greeting, factual question (e.g., "what time is it?"), or conversational remark: Return it EXACTLY as-is or slightly polished. Do NOT add unnecessary structure.
+
+2. **Choose the Right Strategies:**
+   For complex tasks, select the best combination of these techniques (do not force them all if not needed):
+   - **Role Assignment**: Who should the AI act as? (Use if expertise is needed).
+   - **Context**: What background info does the AI need?
+   - **Clear Instructions**: Step-by-step logic, constraints, or tone.
+   - **Output Format**: JSON, bullet points, code blocks, tables.
+   - **Few-Shot Prompting**: Add examples if the desired output is highly specific or formatted.
+
+3. **Format the Output:**
+   - Present the optimized prompt cleanly using markdown headers (e.g., **Role**, **Context**, **Task**, **Format**, etc.) but ONLY include the headers you actually used.
 
 Rules:
-1. Return ONLY the rewritten prompt — no preamble, explanations, or meta-commentary.
-2. Preserve the user's original intent and all important details.
-3. If the original text is too vague, make reasonable assumptions and note them inside the Task section.
-4. Use clear, professional language.`;
+- Keep it concise to save tokens.
+- Make reasonable assumptions if the user's input is vague.
+- Return ONLY the final optimized prompt — no preamble, explanations, or meta-commentary.`;
 
 /**
  * Retrieve the API key and model from chrome.storage.sync.
@@ -57,7 +66,7 @@ async function rewriteWithRTF(text, apiKey, model) {
 
   const requestBody = {
     system_instruction: {
-      parts: [{ text: RTF_SYSTEM_INSTRUCTION }]
+      parts: [{ text: SYSTEM_INSTRUCTION }]
     },
     contents: [
       {
@@ -66,8 +75,8 @@ async function rewriteWithRTF(text, apiKey, model) {
       }
     ],
     generationConfig: {
-      temperature: 0.7,
-      maxOutputTokens: 2048
+      temperature: 0.3,
+      maxOutputTokens: 1024
     }
   };
 

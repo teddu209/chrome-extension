@@ -130,14 +130,16 @@
         // Standard textarea
         if (tag === 'textarea') return true;
 
-        // Contenteditable divs
-        if (el.getAttribute('contenteditable') === 'true' ||
-            el.getAttribute('contenteditable') === '') {
+        // Contenteditable divs (often used by Prosemirror/Draft.js in AI chats)
+        if (el.isContentEditable || el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '') {
             return true;
         }
 
-        // Also check for role="textbox" (used by some editors)
-        if (el.getAttribute('role') === 'textbox') return true;
+        // Special roles used by Gemini, Claude, and others
+        const role = el.getAttribute('role');
+        if (role === 'textbox' || role === 'combobox' || role === 'search') {
+            return true;
+        }
 
         return false;
     }
@@ -149,7 +151,8 @@
         if (field.tagName.toLowerCase() === 'textarea') {
             return field.value;
         }
-        // Contenteditable
+        // Contenteditable (Prosemirror/Draft.js)
+        // .innerText is usually best to preserve line breaks in divs
         return field.innerText || field.textContent || '';
     }
 
@@ -172,10 +175,26 @@
             field.dispatchEvent(new Event('input', { bubbles: true }));
             field.dispatchEvent(new Event('change', { bubbles: true }));
         } else {
-            // Contenteditable
+            // Complex Contenteditable (Gemini, Claude, ChatGPT)
             field.focus();
-            // Clear existing content
-            field.innerText = text;
+
+            // For Prosemirror (Claude/Gemini) we must select all and use execCommand or insertText 
+            // so the internal state manager registers the change. Just setting innerText breaks the editor.
+            const selection = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(field);
+            selection.removeAllRanges();
+            selection.addRange(range);
+
+            // Using insertText triggers the input events properly in modern browsers
+            const success = document.execCommand('insertText', false, text);
+
+            if (!success) {
+                // Fallback if execCommand fails
+                field.innerText = text;
+            }
+
+            // Dispatch standard events just in case so React knows text changed
             field.dispatchEvent(new Event('input', { bubbles: true }));
         }
     }
@@ -219,9 +238,9 @@
         removeSparkle();
         activeField = field;
 
-        // Minimum size guard
+        // Minimum size guard (relaxed height constraint for single-line editable divs)
         const rect = field.getBoundingClientRect();
-        if (rect.width < MIN_FIELD_WIDTH || rect.height < MIN_FIELD_HEIGHT) return;
+        if (rect.width < 50 || rect.height < 15) return;
 
         // Create wrapper element
         sparkleWrapper = document.createElement('div');
