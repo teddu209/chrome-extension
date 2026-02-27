@@ -3,6 +3,13 @@
  *
  * Detects text input fields, injects a floating Sparkle button via Shadow DOM,
  * and coordinates text rewriting with the background service worker.
+ *
+ * Security features:
+ * - Input character limit (10,000 chars)
+ * - Client-side rate limiting (3 s cooldown)
+ * - Response validation before DOM insertion
+ * - HTML sanitization of API responses for contenteditable fields
+ * - Safe, generic error messages — no raw error leakage
  */
 
 (() => {
@@ -13,8 +20,8 @@
     const BUTTON_ID = 'rtf-sparkle-wrapper';
     const FOCUS_DEBOUNCE_MS = 150;
     const BLUR_DELAY_MS = 250;
-    const MIN_FIELD_WIDTH = 80;
-    const MIN_FIELD_HEIGHT = 30;
+    const MAX_INPUT_CHARS = 10_000;
+    const RATE_LIMIT_MS = 3_000;
 
     /* ──────────────────── State ──────────────────── */
 
@@ -22,6 +29,7 @@
     let sparkleWrapper = null;
     let debounceTimer = null;
     let blurTimer = null;
+    let lastClickTime = 0;
 
     /* ──────────────────── Shadow DOM Styles ──────────────────── */
 
@@ -77,6 +85,12 @@
     .rtf-sparkle-btn.error {
       background: linear-gradient(135deg, #ef4444, #f87171);
       animation: none;
+    }
+
+    .rtf-sparkle-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+      pointer-events: none;
     }
 
     .rtf-tooltip {
@@ -157,9 +171,27 @@
     }
 
     /**
+     * Sanitize text before inserting into contenteditable fields.
+     * Strips dangerous HTML patterns as defense-in-depth.
+     * @param {string} text
+     * @returns {string}
+     */
+    function sanitizeResponseText(text) {
+        if (typeof text !== 'string') return '';
+        // Strip <script> tags and event handler attributes
+        return text
+            .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
+            .replace(/on\w+\s*=\s*["'][^"']*["']/gi, '')
+            .replace(/javascript\s*:/gi, '');
+    }
+
+    /**
      * Set text content in a field, dispatching appropriate events.
      */
     function setFieldText(field, text) {
+        // Sanitize text before insertion (defense-in-depth)
+        const safeText = sanitizeResponseText(text);
+
         if (field.tagName.toLowerCase() === 'textarea') {
             // Use native setter to bypass React/framework wrappers
             const nativeSetter = Object.getOwnPropertyDescriptor(
@@ -167,9 +199,9 @@
             )?.set;
 
             if (nativeSetter) {
-                nativeSetter.call(field, text);
+                nativeSetter.call(field, safeText);
             } else {
-                field.value = text;
+                field.value = safeText;
             }
 
             field.dispatchEvent(new Event('input', { bubbles: true }));
@@ -178,7 +210,7 @@
             // Complex Contenteditable (Gemini, Claude, ChatGPT)
             field.focus();
 
-            // For Prosemirror (Claude/Gemini) we must select all and use execCommand or insertText 
+            // For Prosemirror (Claude/Gemini) we must select all and use execCommand or insertText
             // so the internal state manager registers the change. Just setting innerText breaks the editor.
             const selection = window.getSelection();
             const range = document.createRange();
@@ -187,11 +219,11 @@
             selection.addRange(range);
 
             // Using insertText triggers the input events properly in modern browsers
-            const success = document.execCommand('insertText', false, text);
+            const success = document.execCommand('insertText', false, safeText);
 
             if (!success) {
                 // Fallback if execCommand fails
-                field.innerText = text;
+                field.innerText = safeText;
             }
 
             // Dispatch standard events just in case so React knows text changed
@@ -206,6 +238,7 @@
      */
     function removeSparkle() {
         if (sparkleWrapper) {
+            if (sparkleWrapper._cleanup) sparkleWrapper._cleanup();
             sparkleWrapper.remove();
             sparkleWrapper = null;
         }
@@ -296,10 +329,29 @@
      * Handle the Sparkle button click — extract text, call API, replace.
      */
     async function handleSparkleClick(btn, tooltip, field) {
+        // Client-side rate limiting
+        const now = Date.now();
+        if (now - lastClickTime < RATE_LIMIT_MS) {
+            showTooltipMessage(tooltip, '⏳ Please wait a moment…', 'error', btn);
+            return;
+        }
+        lastClickTime = now;
+
         const text = getFieldText(field).trim();
 
         if (!text) {
             showTooltipMessage(tooltip, '⚠️ Type something first!', 'error', btn);
+            return;
+        }
+
+        // Input size validation
+        if (text.length > MAX_INPUT_CHARS) {
+            showTooltipMessage(
+                tooltip,
+                `⚠️ Text too long (${text.length.toLocaleString()} chars). Max ${MAX_INPUT_CHARS.toLocaleString()}.`,
+                'error',
+                btn
+            );
             return;
         }
 
@@ -311,10 +363,16 @@
         try {
             const response = await chrome.runtime.sendMessage({
                 type: 'REWRITE_RTF',
-                text
+                text,
             });
 
-            if (response?.success) {
+            // Validate response shape
+            if (
+                response &&
+                response.success === true &&
+                typeof response.rewritten === 'string' &&
+                response.rewritten.trim().length > 0
+            ) {
                 setFieldText(field, response.rewritten);
                 btn.classList.remove('loading');
                 btn.classList.add('success');
@@ -327,13 +385,20 @@
                     hideTooltip(tooltip);
                 }, 2500);
             } else {
-                throw new Error(response?.error || 'Unknown error occurred.');
+                // Use the error message from the service worker (already sanitized there)
+                const errorMsg = (response && response.error)
+                    ? response.error
+                    : 'Something went wrong. Please try again.';
+                throw new Error(errorMsg);
             }
         } catch (err) {
             btn.classList.remove('loading');
             btn.classList.add('error');
             btn.textContent = '✕';
-            showTooltipMessage(tooltip, err.message, 'error', btn);
+
+            // Show safe error message — the service worker already sanitizes errors
+            const displayMessage = err.message || 'Something went wrong. Please try again.';
+            showTooltipMessage(tooltip, displayMessage, 'error', btn);
 
             setTimeout(() => {
                 btn.classList.remove('error');
@@ -434,7 +499,7 @@
 
     observer.observe(document.body, {
         childList: true,
-        subtree: true
+        subtree: true,
     });
 
     /* ──────────────────── Cleanup on unload ──────────────────── */

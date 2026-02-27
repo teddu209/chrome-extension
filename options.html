@@ -4,6 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'self';">
   <title>RTF Prompt Structurer — Options</title>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
@@ -20,7 +21,7 @@
       color: #e0e7ff;
       min-height: 100vh;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
       padding: 24px;
     }
@@ -34,6 +35,7 @@
       padding: 40px 36px;
       box-shadow: 0 8px 40px rgba(99, 102, 241, 0.15),
         0 0 80px rgba(139, 92, 246, 0.06);
+      margin-top: 20px;
     }
 
     .header {
@@ -246,6 +248,141 @@
       color: #a78bfa;
       text-decoration: underline;
     }
+
+    /* ──────────────────── Logging Section ──────────────────── */
+
+    .section-divider {
+      margin: 32px 0;
+      border: none;
+      border-top: 1px solid rgba(139, 92, 246, 0.15);
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+
+    .section-header h2 {
+      font-size: 16px;
+      font-weight: 600;
+      color: #c4b5fd;
+    }
+
+    .toggle-switch {
+      position: relative;
+      display: inline-block;
+      width: 44px;
+      height: 24px;
+    }
+
+    .toggle-switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .toggle-slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: rgba(100, 116, 139, 0.3);
+      border-radius: 24px;
+      transition: background 0.3s ease;
+    }
+
+    .toggle-slider::before {
+      content: '';
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      bottom: 3px;
+      background: #e0e7ff;
+      border-radius: 50%;
+      transition: transform 0.3s ease;
+    }
+
+    .toggle-switch input:checked+.toggle-slider {
+      background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    }
+
+    .toggle-switch input:checked+.toggle-slider::before {
+      transform: translateX(20px);
+    }
+
+    .log-info {
+      font-size: 12px;
+      color: #64748b;
+      margin-bottom: 16px;
+      line-height: 1.5;
+    }
+
+    .log-count {
+      font-size: 13px;
+      color: #94a3b8;
+      margin-bottom: 12px;
+    }
+
+    .log-count strong {
+      color: #c4b5fd;
+    }
+
+    .btn-danger {
+      width: 100%;
+      padding: 13px;
+      font-family: 'Inter', sans-serif;
+      font-size: 14px;
+      font-weight: 600;
+      color: #fca5a5;
+      background: transparent;
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      border-radius: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      letter-spacing: 0.02em;
+    }
+
+    .btn-danger:hover {
+      background: rgba(239, 68, 68, 0.1);
+      border-color: #ef4444;
+      color: #f87171;
+    }
+
+    .btn-danger:active {
+      transform: translateY(1px);
+    }
+
+    .transparency-note {
+      margin-top: 20px;
+      padding: 14px 16px;
+      background: rgba(99, 102, 241, 0.06);
+      border: 1px solid rgba(99, 102, 241, 0.15);
+      border-radius: 12px;
+      font-size: 12px;
+      color: #94a3b8;
+      line-height: 1.6;
+    }
+
+    .transparency-note strong {
+      color: #c4b5fd;
+      display: block;
+      margin-bottom: 6px;
+      font-size: 13px;
+    }
+
+    .transparency-note ul {
+      margin: 8px 0 0 16px;
+      padding: 0;
+    }
+
+    .transparency-note li {
+      margin-bottom: 4px;
+    }
   </style>
 </head>
 
@@ -290,6 +427,42 @@
         <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio → API
           Keys</a>
       </p>
+    </div>
+
+    <!-- ──────────────────── Logging Section ──────────────────── -->
+
+    <hr class="section-divider">
+
+    <div class="section-header">
+      <h2>📊 Usage Logging</h2>
+      <label class="toggle-switch" title="Enable or disable usage logging">
+        <input type="checkbox" id="loggingToggle">
+        <span class="toggle-slider"></span>
+      </label>
+    </div>
+
+    <p class="log-info">
+      When enabled, the extension logs anonymized usage events locally on your device.
+      No data is transmitted externally. You can export or clear logs at any time.
+    </p>
+
+    <p class="log-count" id="logCount">Log entries: <strong>0</strong></p>
+
+    <div class="button-group" style="margin-bottom: 12px;">
+      <button class="btn-outline" id="exportLogsBtn" type="button">📥 Export Logs</button>
+      <button class="btn-danger" id="clearLogsBtn" type="button">🗑 Clear Logs</button>
+    </div>
+
+    <div class="transparency-note">
+      <strong>🔒 What we log (and don't)</strong>
+      <ul>
+        <li>✅ Timestamp, active domain, action type (clicked/success/failure)</li>
+        <li>✅ Response latency and approximate character counts</li>
+        <li>✅ Extension install/update events</li>
+        <li>❌ Never: raw text you type, API keys, full AI responses, or personal info</li>
+      </ul>
+      Logs are stored locally on your device only. Nothing is ever sent to any server.
+      Logging is <strong>off by default</strong> — enable it above if you'd like to track your usage.
     </div>
   </div>
 
