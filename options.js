@@ -1,8 +1,9 @@
 /**
  * RTF Prompt Structurer — Options Page Script
  *
- * Handles API key storage, retrieval, validation, and logging controls.
- * Uses chrome.storage.sync for settings and chrome.storage.local for logs.
+ * Handles AI availability checking, model download triggering,
+ * and logging controls.
+ * Uses chrome.storage.local for logs and download progress.
  */
 
 (() => {
@@ -10,12 +11,16 @@
 
     /* ──────────────────── DOM Elements ──────────────────── */
 
-    const apiKeyInput = document.getElementById('apiKey');
-    const geminiModelInput = document.getElementById('geminiModel');
-    const saveBtn = document.getElementById('saveBtn');
-    const validateBtn = document.getElementById('validateBtn');
+    // AI Status elements
+    const statusDot = document.getElementById('statusDot');
+    const statusLabel = document.getElementById('statusLabel');
+    const statusDescription = document.getElementById('statusDescription');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const recheckBtn = document.getElementById('recheckBtn');
+    const progressWrapper = document.getElementById('progressWrapper');
+    const progressFill = document.getElementById('progressFill');
+    const progressText = document.getElementById('progressText');
     const statusEl = document.getElementById('status');
-    const toggleBtn = document.getElementById('toggleBtn');
 
     // Logging elements
     const loggingToggle = document.getElementById('loggingToggle');
@@ -28,29 +33,221 @@
     const LOG_STORAGE_KEY = 'rtf_logs';
     const LOG_ENABLED_KEY = 'rtf_logging_enabled';
 
-    /* ──────────────────── Load saved settings ──────────────────── */
+    /* ──────────────────── AI Availability Check ──────────────────── */
 
-    chrome.storage.sync.get(['geminiApiKey', 'geminiModel'], (result) => {
-        if (result.geminiApiKey) {
-            apiKeyInput.value = result.geminiApiKey;
+    const STATUS_CONFIG = {
+        available: {
+            dotClass: 'available',
+            label: 'Ready to use ✨',
+            description: 'Chrome Built-in AI (Gemini Nano) is available and ready. The sparkle button will work on any text field.',
+            showDownload: false,
+        },
+        downloadable: {
+            dotClass: 'unavailable',
+            label: 'Model not downloaded',
+            description: 'The AI model is available for download but hasn\'t been downloaded yet. Click "Download Model" to get started.',
+            showDownload: true,
+        },
+        downloading: {
+            dotClass: 'downloading',
+            label: 'Downloading model…',
+            description: 'The AI model is currently being downloaded. This may take a few minutes depending on your connection.',
+            showDownload: false,
+        },
+        unavailable: {
+            dotClass: 'unavailable',
+            label: 'Not available',
+            description: 'Chrome Built-in AI is not available on this browser. Please check the requirements below and ensure you\'re using Chrome 138+ with the correct flags enabled.',
+            showDownload: false,
+        },
+        checking: {
+            dotClass: 'checking',
+            label: 'Checking availability…',
+            description: 'Verifying that Chrome\'s Built-in AI (Gemini Nano) is available on your device.',
+            showDownload: false,
+        },
+    };
+
+    /**
+     * Update the AI status UI.
+     * @param {string} status - One of: 'available', 'downloadable', 'downloading', 'unavailable', 'checking'
+     */
+    function updateAIStatus(status) {
+        const config = STATUS_CONFIG[status] || STATUS_CONFIG.unavailable;
+
+        // Update dot
+        statusDot.className = `status-dot ${config.dotClass}`;
+
+        // Update text
+        statusLabel.textContent = config.label;
+        statusDescription.textContent = config.description;
+
+        // Show/hide download button
+        if (config.showDownload) {
+            downloadBtn.classList.add('visible');
+        } else {
+            downloadBtn.classList.remove('visible');
         }
 
-        let savedModel = result.geminiModel;
-        // Auto-migrate away from deprecated 2.0-flash
-        if (savedModel === 'gemini-2.0-flash') {
-            savedModel = 'gemini-2.5-flash';
+        // Show/hide progress bar for downloading state
+        if (status === 'downloading') {
+            progressWrapper.classList.add('visible');
+        } else if (status !== 'downloading') {
+            progressWrapper.classList.remove('visible');
         }
+    }
 
-        if (savedModel) {
-            geminiModelInput.value = savedModel;
+    /**
+     * Check AI availability by sending a message to the background service worker.
+     */
+    async function checkAIAvailability() {
+        updateAIStatus('checking');
+
+        try {
+            const response = await chrome.runtime.sendMessage({ type: 'CHECK_AI_AVAILABILITY' });
+            const availability = response?.availability || 'unavailable';
+            updateAIStatus(availability);
+        } catch {
+            updateAIStatus('unavailable');
+        }
+    }
+
+    // Check on page load
+    checkAIAvailability();
+
+    // Re-check button
+    recheckBtn.addEventListener('click', () => {
+        checkAIAvailability();
+    });
+
+    /* ──────────────────── Download Model ──────────────────── */
+
+    downloadBtn.addEventListener('click', async () => {
+        downloadBtn.disabled = true;
+        downloadBtn.textContent = 'Starting download…';
+        updateAIStatus('downloading');
+
+        // Reset progress
+        chrome.storage.local.set({ ai_download_progress: 0 });
+        progressFill.style.width = '0%';
+        progressText.textContent = '0%';
+
+        try {
+            const response = await chrome.runtime.sendMessage({ type: 'DOWNLOAD_AI_MODEL' });
+
+            if (response?.success) {
+                updateAIStatus('available');
+                showStatus('AI model downloaded and ready! ✨', 'success');
+            } else {
+                updateAIStatus('downloadable');
+                showStatus(response?.error || 'Download failed. Please try again.', 'error');
+            }
+        } catch {
+            updateAIStatus('downloadable');
+            showStatus('Failed to communicate with the extension. Please reload the page.', 'error');
+        } finally {
+            downloadBtn.disabled = false;
+            downloadBtn.textContent = 'Download Model';
         }
     });
 
+    // Listen for download progress updates from background
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local' && changes.ai_download_progress) {
+            const progress = changes.ai_download_progress.newValue;
+            if (typeof progress === 'number') {
+                progressFill.style.width = `${progress}%`;
+                progressText.textContent = `${progress}%`;
+
+                if (progress >= 100) {
+                    progressWrapper.classList.remove('visible');
+                }
+            }
+        }
+    });
+
+    /* ──────────────────── Dashboard Logic ──────────────────── */
+
+    const dashContainer = document.getElementById('dashboardContainer');
+    const dashHiddenMsg = document.getElementById('dashboardHiddenMsg');
+    const dashTodayCount = document.getElementById('dashTodayCount');
+    const dashTotalCount = document.getElementById('dashTotalCount');
+    const dashTokensToday = document.getElementById('dashTokensToday');
+    const dashLatency = document.getElementById('dashLatency');
+
+    /**
+     * Parse logs and render the dashboard metrics.
+     * @param {Array} logs
+     * @param {boolean} loggingEnabled
+     */
+    function renderDashboard(logs, loggingEnabled) {
+        if (!loggingEnabled) {
+            dashContainer.style.display = 'none';
+            dashHiddenMsg.style.display = 'block';
+            return;
+        }
+
+        dashContainer.style.display = 'grid';
+        dashHiddenMsg.style.display = 'none';
+
+        if (!Array.isArray(logs) || logs.length === 0) {
+            dashTodayCount.textContent = '0';
+            dashTotalCount.textContent = '0';
+            dashTokensToday.textContent = '0';
+            dashLatency.textContent = '0';
+            return;
+        }
+
+        // Get start of today in local time
+        const now = new Date();
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+        let todayCount = 0;
+        let totalCount = 0;
+        let todayChars = 0;
+        let todayLatencySum = 0;
+
+        logs.forEach(log => {
+            if (log.event === 'use' && log.action === 'success') {
+                totalCount++;
+
+                const logTime = new Date(log.ts).getTime();
+                if (logTime >= startOfToday) {
+                    todayCount++;
+                    todayChars += (log.charCountIn || 0) + (log.charCountOut || 0);
+                    if (log.latencyMs) {
+                        todayLatencySum += log.latencyMs;
+                    }
+                }
+            }
+        });
+
+        const avgLatency = todayCount > 0 && todayLatencySum > 0
+            ? Math.round(todayLatencySum / todayCount)
+            : 0;
+
+        // Estimate tokens (roughly 1 token = 4 characters)
+        const todayTokens = Math.round(todayChars / 4);
+
+        // Format large numbers nicely
+        dashTodayCount.textContent = todayCount.toLocaleString();
+        dashTotalCount.textContent = totalCount.toLocaleString();
+        dashTokensToday.textContent = todayTokens > 9999 ? (todayTokens / 1000).toFixed(1) + 'k' : todayTokens.toLocaleString();
+        dashLatency.textContent = avgLatency.toLocaleString();
+    }
+
     /* ──────────────────── Load logging state ──────────────────── */
 
+    let currentLogs = [];
+    let isLoggingEnabled = false;
+
     chrome.storage.local.get([LOG_ENABLED_KEY, LOG_STORAGE_KEY], (result) => {
-        loggingToggle.checked = result[LOG_ENABLED_KEY] === true;
-        updateLogCount(result[LOG_STORAGE_KEY]);
+        isLoggingEnabled = result[LOG_ENABLED_KEY] === true;
+        currentLogs = Array.isArray(result[LOG_STORAGE_KEY]) ? result[LOG_STORAGE_KEY] : [];
+
+        loggingToggle.checked = isLoggingEnabled;
+        updateLogCount(currentLogs);
+        renderDashboard(currentLogs, isLoggingEnabled);
     });
 
     /**
@@ -63,128 +260,23 @@
     }
 
     /**
-     * Refresh the log count from storage.
+     * Refresh the log count and dashboard from storage.
      */
-    function refreshLogCount() {
+    function refreshData() {
         chrome.storage.local.get([LOG_STORAGE_KEY], (result) => {
-            updateLogCount(result[LOG_STORAGE_KEY]);
+            currentLogs = Array.isArray(result[LOG_STORAGE_KEY]) ? result[LOG_STORAGE_KEY] : [];
+            updateLogCount(currentLogs);
+            renderDashboard(currentLogs, isLoggingEnabled);
         });
     }
-
-    /* ──────────────────── Toggle visibility ──────────────────── */
-
-    toggleBtn.addEventListener('click', () => {
-        const isPassword = apiKeyInput.type === 'password';
-        apiKeyInput.type = isPassword ? 'text' : 'password';
-        toggleBtn.textContent = isPassword ? '🙈' : '👁';
-        toggleBtn.title = isPassword ? 'Hide key' : 'Show key';
-    });
-
-    /* ──────────────────── Save handler ──────────────────── */
-
-    saveBtn.addEventListener('click', () => {
-        const key = apiKeyInput.value.trim();
-        const model = geminiModelInput.value;
-
-        if (!key) {
-            showStatus('Please enter a valid API key.', 'error');
-            return;
-        }
-
-        // Basic format validation (Gemini keys start with "AIza")
-        if (key.length < 20) {
-            showStatus('This key looks too short. Please check and try again.', 'error');
-            return;
-        }
-
-        saveBtn.textContent = 'Saving…';
-        saveBtn.disabled = true;
-
-        chrome.storage.sync.set({ geminiApiKey: key, geminiModel: model }, () => {
-            if (chrome.runtime.lastError) {
-                showStatus('Failed to save settings. Please try again.', 'error');
-            } else {
-                showStatus('Settings saved successfully! ✨', 'success');
-            }
-
-            saveBtn.textContent = 'Save Settings';
-            saveBtn.disabled = false;
-        });
-    });
-
-    /* ──────────────────── Validate handler ──────────────────── */
-
-    let lastValidateTime = 0;
-    const VALIDATE_COOLDOWN_MS = 5000;
-
-    validateBtn.addEventListener('click', async () => {
-        const key = apiKeyInput.value.trim();
-        const model = geminiModelInput.value;
-
-        if (!key) {
-            showStatus('Please enter an API key to validate.', 'error');
-            return;
-        }
-
-        // Rate limit validation requests
-        const now = Date.now();
-        if (now - lastValidateTime < VALIDATE_COOLDOWN_MS) {
-            showStatus('Please wait a moment before validating again.', 'error');
-            return;
-        }
-        lastValidateTime = now;
-
-        validateBtn.textContent = 'Validating…';
-        validateBtn.disabled = true;
-
-        try {
-            // Validate by making a tiny request to the chosen model
-            const requestBody = {
-                contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
-                generationConfig: { maxOutputTokens: 1 },
-            };
-
-            const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestBody),
-            });
-
-            if (response.ok) {
-                showStatus(`API key and ${model} are valid! ✨`, 'success');
-            } else {
-                const status = response.status;
-                if (status === 401 || status === 403) {
-                    showStatus('Authentication failed. Please check your API key.', 'error');
-                } else if (status === 404) {
-                    showStatus(`Model "${model}" was not found. Please select a different model.`, 'error');
-                } else if (status === 429) {
-                    showStatus('Rate limited. Please wait and try again.', 'error');
-                } else {
-                    showStatus(`Validation failed (status ${status}). Please try again.`, 'error');
-                }
-            }
-        } catch (err) {
-            showStatus('Network error. Please check your connection and try again.', 'error');
-        } finally {
-            validateBtn.textContent = 'Validate';
-            validateBtn.disabled = false;
-        }
-    });
-
-    /* ──────────────────── Allow Enter key ──────────────────── */
-
-    apiKeyInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            saveBtn.click();
-        }
-    });
 
     /* ──────────────────── Logging Toggle ──────────────────── */
 
     loggingToggle.addEventListener('change', () => {
-        chrome.storage.local.set({ [LOG_ENABLED_KEY]: loggingToggle.checked });
+        isLoggingEnabled = loggingToggle.checked;
+        chrome.storage.local.set({ [LOG_ENABLED_KEY]: isLoggingEnabled }, () => {
+            renderDashboard(currentLogs, isLoggingEnabled);
+        });
     });
 
     /* ──────────────────── Export Logs ──────────────────── */
@@ -222,7 +314,7 @@
         }
 
         chrome.storage.local.remove([LOG_STORAGE_KEY], () => {
-            refreshLogCount();
+            refreshData();
             showStatus('All logs cleared.', 'success');
         });
     });
@@ -239,12 +331,11 @@
         }, 4000);
     }
 
-    /* ──────────────────── Refresh log count periodically ──────────────────── */
+    /* ──────────────────── Refresh log count on storage changes ──────────────────── */
 
-    // Refresh count when storage changes (e.g., new logs from background)
     chrome.storage.onChanged.addListener((changes, areaName) => {
         if (areaName === 'local' && changes[LOG_STORAGE_KEY]) {
-            updateLogCount(changes[LOG_STORAGE_KEY].newValue);
+            refreshData();
         }
     });
 })();

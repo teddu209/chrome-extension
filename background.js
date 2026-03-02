@@ -1,15 +1,14 @@
 /**
  * RTF Prompt Structurer — Background Service Worker
  *
- * Handles secure LLM API calls using the Gemini API.
- * Keeps the API key out of the content script context.
+ * Handles on-device LLM calls using Chrome's Built-in AI (Prompt API).
+ * Uses Gemini Nano running locally — no API key required.
  *
  * Security features:
  * - Strict message validation (schema + sender verification)
  * - Input size limits (10,000 chars max)
  * - Per-tab rate limiting (3 s cooldown)
- * - Model allowlist to prevent URL injection
- * - Safe error handling (never leaks API keys or raw errors)
+ * - Safe error handling (never leaks raw errors)
  * - Privacy-preserving logging
  */
 
@@ -19,36 +18,18 @@ import { log } from './logger.js';
 
 const MAX_INPUT_CHARS = 10_000;
 const RATE_LIMIT_MS = 3_000;
-const GEMINI_API_ORIGIN = 'https://generativelanguage.googleapis.com';
 
-/** Only these model IDs may be used in the API URL. */
-const ALLOWED_MODELS = new Set([
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-1.5-pro',
-  'gemini-1.5-flash',
-]);
+const SYSTEM_INSTRUCTION = `You are a prompt optimizer. Rewrite the raw input into a single, high-quality prompt.
+Use the RTF framework (Role, Task, Format) where applicable.
 
-const SYSTEM_INSTRUCTION = `You are an expert prompt engineer. Your goal is to optimize the user's raw input into the most effective prompt possible, ONLY using techniques that are actually necessary for the given request.
-
-1. **Evaluate Request Complexity:**
-   - If it's a simple greeting, factual question (e.g., "what time is it?"), or conversational remark: Return it EXACTLY as-is or slightly polished. Do NOT add unnecessary structure.
-
-2. **Choose the Right Strategies:**
-   For complex tasks, select the best combination of these techniques (do not force them all if not needed):
-   - **Role Assignment**: Who should the AI act as? (Use if expertise is needed).
-   - **Context**: What background info does the AI need?
-   - **Clear Instructions**: Step-by-step logic, constraints, or tone.
-   - **Output Format**: JSON, bullet points, code blocks, tables.
-   - **Few-Shot Prompting**: Add examples if the desired output is highly specific or formatted.
-
-3. **Format the Output:**
-   - Present the optimized prompt cleanly using markdown headers (e.g., **Role**, **Context**, **Task**, **Format**, etc.) but ONLY include the headers you actually used.
+Output exactly in this structure if the task is complex:
+"Act as a [Role]. Your task is to [Task]. Format your response as [Format]."
 
 Rules:
-- Keep it concise to save tokens.
-- Make reasonable assumptions if the user's input is vague.
-- Return ONLY the final optimized prompt — no preamble, explanations, or meta-commentary.`;
+- Infer the best Role and Format if missing.
+- Add useful details to the Task.
+- If the input is a simple greeting or factual question, return it as-is or slightly polished.
+- Return ONLY the final prompt. No conversational text.`;
 
 /* ──────────────────── Rate Limiter ──────────────────── */
 
@@ -72,120 +53,96 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabCooldowns.delete(tabId);
 });
 
-/* ──────────────────── Settings ──────────────────── */
+/* ──────────────────── Built-in AI ──────────────────── */
+
+let baseSession = null;
 
 /**
- * Retrieve the API key and model from chrome.storage.sync.
- * @returns {Promise<{apiKey: string, model: string}>}
- */
-function getSettings() {
-  return new Promise((resolve, reject) => {
-    chrome.storage.sync.get(['geminiApiKey', 'geminiModel'], (result) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else if (!result.geminiApiKey) {
-        reject(new Error('API_KEY_MISSING'));
-      } else {
-        let modelToUse = result.geminiModel || 'gemini-2.5-flash';
-
-        // Auto-migrate away from deprecated 2.0-flash if it's stuck in storage
-        if (modelToUse === 'gemini-2.0-flash') {
-          modelToUse = 'gemini-2.5-flash';
-        }
-
-        // Enforce model allowlist
-        if (!ALLOWED_MODELS.has(modelToUse)) {
-          modelToUse = 'gemini-2.5-flash';
-        }
-
-        resolve({
-          apiKey: result.geminiApiKey,
-          model: modelToUse,
-        });
-      }
-    });
-  });
-}
-
-/* ──────────────────── API Call ──────────────────── */
-
-/**
- * Call the Gemini API to rewrite text using the RTF framework.
+ * Rewrite text using Chrome's Built-in AI (Prompt API).
+ * Clones a long-lived base session holding the system prompt for lower latency.
+ *
  * @param {string} text - The user's original text.
- * @param {string} apiKey - The Gemini API key.
- * @param {string} model - The Gemini model to use.
  * @returns {Promise<string>} The rewritten prompt.
  */
-async function rewriteWithRTF(text, apiKey, model) {
-  const apiUrl = `${GEMINI_API_ORIGIN}/v1beta/models/${model}:generateContent`;
+async function rewriteWithBuiltInAI(text) {
+  // Check if the Prompt API is available
+  if (typeof LanguageModel === 'undefined') {
+    throw new Error('AI_NOT_AVAILABLE');
+  }
 
-  const requestBody = {
-    system_instruction: {
-      parts: [{ text: SYSTEM_INSTRUCTION }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text }],
-      },
-    ],
-    generationConfig: {
-      temperature: 0.3,
-      maxOutputTokens: 1024,
-    },
-  };
+  const availability = await LanguageModel.availability();
 
-  const response = await fetch(`${apiUrl}?key=${apiKey}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody),
-  });
+  if (availability === 'unavailable') {
+    throw new Error('AI_NOT_AVAILABLE');
+  }
 
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    const status = response.status;
-    // Map to safe error codes — never expose raw API error details
-    if (status === 401 || status === 403) {
-      throw new Error('API_AUTH_FAILED');
-    } else if (status === 429) {
-      throw new Error('API_RATE_LIMITED');
-    } else if (status === 404) {
-      throw new Error('API_MODEL_NOT_FOUND');
-    } else if (status >= 500) {
-      throw new Error('API_SERVER_ERROR');
-    } else {
-      // For other error codes, use a safe generic message
-      // Log the status for debugging but don't send raw details to content script
-      throw new Error(`API_ERROR_${status}`);
+  if (availability === 'downloadable') {
+    throw new Error('AI_MODEL_DOWNLOADABLE');
+  }
+
+  if (availability === 'downloading') {
+    throw new Error('AI_MODEL_DOWNLOADING');
+  }
+
+  let session;
+
+  try {
+    // Create base session if it doesn't exist
+    if (!baseSession) {
+      baseSession = await LanguageModel.create({
+        initialPrompts: [{ role: 'system', content: SYSTEM_INSTRUCTION }],
+      });
+    }
+
+    // Clone it for this specific request to maintain independence (no history leak)
+    session = await baseSession.clone();
+  } catch (err) {
+    // If clone fails (e.g., worker slept or memory purged), recreate from scratch
+    if (baseSession) {
+      try { baseSession.destroy(); } catch (e) { }
+      baseSession = null;
+    }
+
+    try {
+      baseSession = await LanguageModel.create({
+        initialPrompts: [{ role: 'system', content: SYSTEM_INSTRUCTION }],
+      });
+      session = await baseSession.clone();
+    } catch (e) {
+      throw new Error('AI_SESSION_ERROR');
     }
   }
 
-  const data = await response.json();
-  const candidate = data?.candidates?.[0];
+  try {
+    const result = await session.prompt(text);
 
-  if (!candidate || !candidate.content?.parts?.[0]?.text) {
-    throw new Error('API_EMPTY_RESPONSE');
+    if (!result || typeof result !== 'string' || result.trim().length === 0) {
+      throw new Error('AI_EMPTY_RESPONSE');
+    }
+
+    return result.trim();
+  } finally {
+    // Always destroy the CLI clone to free RAM/GPU memory for this specific prompt
+    if (session) {
+      try { session.destroy(); } catch (e) { }
+    }
   }
-
-  return candidate.content.parts[0].text.trim();
 }
 
 /* ──────────────────── Safe Error Messages ──────────────────── */
 
 /** Map internal error codes to user-friendly messages. */
 const ERROR_MESSAGES = {
-  API_KEY_MISSING:
-    'Please set your Gemini API key in the extension options (right-click the extension icon → Options).',
-  API_AUTH_FAILED:
-    'API authentication failed. Please check your API key in extension options.',
-  API_RATE_LIMITED:
-    'Too many requests. Please wait a moment and try again.',
-  API_MODEL_NOT_FOUND:
-    'The selected model was not found. Please check your model selection in options.',
-  API_SERVER_ERROR:
-    'The Gemini API is temporarily unavailable. Please try again later.',
-  API_EMPTY_RESPONSE:
-    'No response received from the API. Please try again.',
+  AI_NOT_AVAILABLE:
+    'Chrome Built-in AI is not available. Please use Chrome 138+ and enable the required flags in chrome://flags.',
+  AI_MODEL_DOWNLOADABLE:
+    'The AI model needs to be downloaded first. Please open the extension options and click "Download Model".',
+  AI_MODEL_DOWNLOADING:
+    'The AI model is currently downloading. Please wait and try again in a few minutes.',
+  AI_SESSION_ERROR:
+    'Failed to start an AI session. Please check chrome://on-device-internals for model status.',
+  AI_EMPTY_RESPONSE:
+    'No response received from the AI model. Please try again.',
   INPUT_TOO_LONG:
     `Input is too long (max ${MAX_INPUT_CHARS.toLocaleString()} characters). Please shorten your text.`,
   RATE_LIMITED:
@@ -200,14 +157,13 @@ const ERROR_MESSAGES = {
  * @returns {string}
  */
 function getSafeErrorMessage(code) {
-  // Check for API_ERROR_NNN pattern
-  if (/^API_ERROR_\d+$/.test(code)) {
-    return 'An API error occurred. Please try again later.';
-  }
   return ERROR_MESSAGES[code] || 'An unexpected error occurred. Please try again.';
 }
 
 /* ──────────────────── Message Validation ──────────────────── */
+
+/** Allowed keys in a valid REWRITE_RTF message. */
+const ALLOWED_MESSAGE_KEYS = new Set(['type', 'text']);
 
 /**
  * Validate an incoming message from a content script.
@@ -215,9 +171,6 @@ function getSafeErrorMessage(code) {
  * @param {chrome.runtime.MessageSender} sender
  * @returns {{valid: boolean, error?: string}}
  */
-/** Allowed keys in a valid REWRITE_RTF message. */
-const ALLOWED_MESSAGE_KEYS = new Set(['type', 'text']);
-
 function validateMessage(message, sender) {
   // Must originate from this extension's own content script
   if (sender.id !== chrome.runtime.id) {
@@ -256,7 +209,6 @@ function validateMessage(message, sender) {
 /* ──────────────────── Install / Update Logging ──────────────────── */
 
 chrome.runtime.onInstalled.addListener((details) => {
-  const version = chrome.runtime.getManifest().version;
   if (details.reason === 'install') {
     log({ event: 'install', action: 'installed', charCountIn: 0, charCountOut: 0 });
   } else if (details.reason === 'update') {
@@ -267,7 +219,58 @@ chrome.runtime.onInstalled.addListener((details) => {
 /* ──────────────────── Message Listener ──────────────────── */
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Only handle REWRITE_RTF messages
+  // Handle AI availability check from options page
+  if (message && message.type === 'CHECK_AI_AVAILABILITY') {
+    (async () => {
+      try {
+        if (typeof LanguageModel === 'undefined') {
+          sendResponse({ availability: 'unavailable' });
+          return;
+        }
+        const availability = await LanguageModel.availability();
+        sendResponse({ availability });
+      } catch {
+        sendResponse({ availability: 'unavailable' });
+      }
+    })();
+    return true;
+  }
+
+  // Handle model download trigger from options page
+  if (message && message.type === 'DOWNLOAD_AI_MODEL') {
+    (async () => {
+      try {
+        if (typeof LanguageModel === 'undefined') {
+          sendResponse({ success: false, error: 'Chrome Built-in AI is not available.' });
+          return;
+        }
+
+        const session = await LanguageModel.create({
+          monitor(m) {
+            m.addEventListener('downloadprogress', (e) => {
+              // Send progress updates back via storage (options page listens)
+              chrome.storage.local.set({
+                ai_download_progress: Math.round(e.loaded * 100),
+              });
+            });
+          },
+          initialPrompts: [
+            { role: 'system', content: 'You are a helpful assistant.' },
+          ],
+        });
+
+        // Session created successfully — model is ready
+        session.destroy();
+        chrome.storage.local.set({ ai_download_progress: 100 });
+        sendResponse({ success: true });
+      } catch (err) {
+        sendResponse({ success: false, error: 'Failed to download the AI model. Please check chrome://on-device-internals.' });
+      }
+    })();
+    return true;
+  }
+
+  // Only handle REWRITE_RTF messages beyond this point
   if (!message || message.type !== 'REWRITE_RTF') return false;
 
   // Validate message schema and sender
@@ -296,12 +299,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Handle the async flow
   (async () => {
     try {
-      const { apiKey, model } = await getSettings();
-      const rewritten = await rewriteWithRTF(text, apiKey, model);
+      const rewritten = await rewriteWithBuiltInAI(text);
 
       const latencyMs = Date.now() - startTime;
 
-      // Log success (no raw text or API key)
+      // Log success (no raw text)
       log({
         event: 'use',
         domain: senderUrl,

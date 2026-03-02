@@ -5,10 +5,8 @@
   "description": "Instantly structure your AI prompts using the RTF (Role, Task, Format) framework with one click.",
   "permissions": [
     "storage",
-    "activeTab"
-  ],
-  "host_permissions": [
-    "https://generativelanguage.googleapis.com/*"
+    "activeTab",
+    "aiLanguageModelOriginTrial"
   ],
   "background": {
     "service_worker": "background.js",
