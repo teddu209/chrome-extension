@@ -1,65 +1,24 @@
 /**
- * RTF Prompt Structurer — Background Service Worker
+ * RTF Prompt Structurer — Background Service Worker (Web Automation Version)
  *
- * Handles secure LLM API calls using the Gemini API.
- * Keeps the API key out of the content script context.
+ * Automates a persistent background tab of gemini.google.com to
+ * process prompts without needing an API key.
  *
  * Security features:
- * - Strict message validation (schema + sender verification)
+ * - Strict message validation
  * - Input size limits (10,000 chars max)
- * - Per-tab rate limiting (3 s cooldown)
- * - Model allowlist to prevent URL injection
- * - Safe error handling (never leaks API keys or raw errors)
- * - Privacy-preserving logging
+ * - Per-tab rate limiting
  */
 
 import { log } from './logger.js';
 
-/* ──────────────────── Constants ──────────────────── */
-
 const MAX_INPUT_CHARS = 10_000;
 const RATE_LIMIT_MS = 3_000;
-const GEMINI_API_ORIGIN = 'https://generativelanguage.googleapis.com';
+const GEMINI_URL = 'https://gemini.google.com/';
+const CHATGPT_URL = 'https://chatgpt.com/';
 
-/** Only these model IDs may be used in the API URL. */
-const ALLOWED_MODELS = new Set([
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-1.5-pro',
-  'gemini-1.5-flash',
-]);
-
-const SYSTEM_INSTRUCTION = `You are an expert prompt engineer. Your goal is to optimize the user's raw input into the most effective prompt possible, ONLY using techniques that are actually necessary for the given request.
-
-1. **Evaluate Request Complexity:**
-   - If it's a simple greeting, factual question (e.g., "what time is it?"), or conversational remark: Return it EXACTLY as-is or slightly polished. Do NOT add unnecessary structure.
-
-2. **Choose the Right Strategies:**
-   For complex tasks, select the best combination of these techniques (do not force them all if not needed):
-   - **Role Assignment**: Who should the AI act as? (Use if expertise is needed).
-   - **Context**: What background info does the AI need?
-   - **Clear Instructions**: Step-by-step logic, constraints, or tone.
-   - **Output Format**: JSON, bullet points, code blocks, tables.
-   - **Few-Shot Prompting**: Add examples if the desired output is highly specific or formatted.
-
-3. **Format the Output:**
-   - Present the optimized prompt cleanly using markdown headers (e.g., **Role**, **Context**, **Task**, **Format**, etc.) but ONLY include the headers you actually used.
-
-Rules:
-- Keep it concise to save tokens.
-- Make reasonable assumptions if the user's input is vague.
-- Return ONLY the final optimized prompt — no preamble, explanations, or meta-commentary.`;
-
-/* ──────────────────── Rate Limiter ──────────────────── */
-
-/** @type {Map<number, number>} tabId → last-request timestamp */
 const tabCooldowns = new Map();
 
-/**
- * Check if a tab is within the rate-limit cooldown.
- * @param {number} tabId
- * @returns {boolean} true if the request should be blocked.
- */
 function isRateLimited(tabId) {
   const last = tabCooldowns.get(tabId);
   if (last && Date.now() - last < RATE_LIMIT_MS) return true;
@@ -67,196 +26,88 @@ function isRateLimited(tabId) {
   return false;
 }
 
-// Clean up cooldown entries when tabs are closed
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabCooldowns.delete(tabId);
 });
 
-/* ──────────────────── Settings ──────────────────── */
+// Helper to get or create Gemini Tab
+async function getGeminiTab() {
+  const tabs = await chrome.tabs.query({ url: "*://gemini.google.com/*" });
 
-/**
- * Retrieve the API key and model from chrome.storage.sync.
- * @returns {Promise<{apiKey: string, model: string}>}
- */
-function getSettings() {
-  return new Promise((resolve, reject) => {
-    chrome.storage.sync.get(['geminiApiKey', 'geminiModel'], (result) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else if (!result.geminiApiKey) {
-        reject(new Error('API_KEY_MISSING'));
-      } else {
-        let modelToUse = result.geminiModel || 'gemini-2.5-flash';
+  // Find a tab that is specifically created for background automation (pinned and not active)
+  const bgTabs = tabs.filter(t => t.pinned && !t.active);
+  if (bgTabs.length > 0) {
+    return bgTabs[0];
+  }
 
-        // Auto-migrate away from deprecated 2.0-flash if it's stuck in storage
-        if (modelToUse === 'gemini-2.0-flash') {
-          modelToUse = 'gemini-2.5-flash';
-        }
+  // Create new hidden/pinned tab if none exists. We do NOT want to hijack the user's active Gemini session.
+  const newTab = await chrome.tabs.create({ url: GEMINI_URL, active: false, pinned: true });
 
-        // Enforce model allowlist
-        if (!ALLOWED_MODELS.has(modelToUse)) {
-          modelToUse = 'gemini-2.5-flash';
-        }
-
-        resolve({
-          apiKey: result.geminiApiKey,
-          model: modelToUse,
-        });
+  // Wait for it to load
+  return new Promise((resolve) => {
+    chrome.tabs.onUpdated.addListener(function listener(tabId, info) {
+      if (tabId === newTab.id && info.status === 'complete') {
+        chrome.tabs.onUpdated.removeListener(listener);
+        // Add a small delay for React rendering to finish
+        setTimeout(() => resolve(newTab), 1000);
       }
     });
   });
 }
 
-/* ──────────────────── API Call ──────────────────── */
+// Helper to get or create ChatGPT Tab (Logged out proxy)
+async function getChatGPTTab() {
+  const tabs = await chrome.tabs.query({ url: "*://chatgpt.com/*" });
 
-/**
- * Call the Gemini API to rewrite text using the RTF framework.
- * @param {string} text - The user's original text.
- * @param {string} apiKey - The Gemini API key.
- * @param {string} model - The Gemini model to use.
- * @returns {Promise<string>} The rewritten prompt.
- */
-async function rewriteWithRTF(text, apiKey, model) {
-  const apiUrl = `${GEMINI_API_ORIGIN}/v1beta/models/${model}:generateContent`;
+  // Find a tab that is specifically created for background automation (pinned and not active)
+  const bgTabs = tabs.filter(t => t.pinned && !t.active);
+  if (bgTabs.length > 0) {
+    return bgTabs[0];
+  }
 
-  const requestBody = {
-    system_instruction: {
-      parts: [{ text: SYSTEM_INSTRUCTION }],
-    },
-    contents: [
-      {
-        role: 'user',
-        parts: [{ text }],
-      },
-    ],
-    generationConfig: {
-      temperature: 0.3,
-      maxOutputTokens: 1024,
-    },
-  };
+  // Create new hidden/pinned tab if none exists
+  const newTab = await chrome.tabs.create({ url: CHATGPT_URL, active: false, pinned: true });
 
-  const response = await fetch(`${apiUrl}?key=${apiKey}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody),
+  // Wait for it to load
+  return new Promise((resolve) => {
+    chrome.tabs.onUpdated.addListener(function listener(tabId, info) {
+      if (tabId === newTab.id && info.status === 'complete') {
+        chrome.tabs.onUpdated.removeListener(listener);
+        // Add a small delay for React rendering (chatgpt can be slow)
+        setTimeout(() => resolve(newTab), 1500);
+      }
+    });
   });
-
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    const status = response.status;
-    // Map to safe error codes — never expose raw API error details
-    if (status === 401 || status === 403) {
-      throw new Error('API_AUTH_FAILED');
-    } else if (status === 429) {
-      throw new Error('API_RATE_LIMITED');
-    } else if (status === 404) {
-      throw new Error('API_MODEL_NOT_FOUND');
-    } else if (status >= 500) {
-      throw new Error('API_SERVER_ERROR');
-    } else {
-      // For other error codes, use a safe generic message
-      // Log the status for debugging but don't send raw details to content script
-      throw new Error(`API_ERROR_${status}`);
-    }
-  }
-
-  const data = await response.json();
-  const candidate = data?.candidates?.[0];
-
-  if (!candidate || !candidate.content?.parts?.[0]?.text) {
-    throw new Error('API_EMPTY_RESPONSE');
-  }
-
-  return candidate.content.parts[0].text.trim();
 }
 
-/* ──────────────────── Safe Error Messages ──────────────────── */
-
-/** Map internal error codes to user-friendly messages. */
 const ERROR_MESSAGES = {
-  API_KEY_MISSING:
-    'Please set your Gemini API key in the extension options (right-click the extension icon → Options).',
-  API_AUTH_FAILED:
-    'API authentication failed. Please check your API key in extension options.',
-  API_RATE_LIMITED:
-    'Too many requests. Please wait a moment and try again.',
-  API_MODEL_NOT_FOUND:
-    'The selected model was not found. Please check your model selection in options.',
-  API_SERVER_ERROR:
-    'The Gemini API is temporarily unavailable. Please try again later.',
-  API_EMPTY_RESPONSE:
-    'No response received from the API. Please try again.',
-  INPUT_TOO_LONG:
-    `Input is too long (max ${MAX_INPUT_CHARS.toLocaleString()} characters). Please shorten your text.`,
-  RATE_LIMITED:
-    'Please wait a few seconds between requests.',
-  INVALID_REQUEST:
-    'Invalid request received.',
+  INPUT_TOO_LONG: `Input is too long (max ${MAX_INPUT_CHARS.toLocaleString()} characters). Please shorten your text.`,
+  RATE_LIMITED: 'Please wait a few seconds between requests.',
+  INVALID_REQUEST: 'Invalid request received.',
+  WEB_AUTOMATION_FAILED: 'Could not automate Gemini. Make sure you are logged into gemini.google.com.'
 };
 
-/**
- * Get a safe, user-facing error message for an error code.
- * @param {string} code
- * @returns {string}
- */
 function getSafeErrorMessage(code) {
-  // Check for API_ERROR_NNN pattern
-  if (/^API_ERROR_\d+$/.test(code)) {
-    return 'An API error occurred. Please try again later.';
-  }
   return ERROR_MESSAGES[code] || 'An unexpected error occurred. Please try again.';
 }
 
-/* ──────────────────── Message Validation ──────────────────── */
-
-/**
- * Validate an incoming message from a content script.
- * @param {object} message
- * @param {chrome.runtime.MessageSender} sender
- * @returns {{valid: boolean, error?: string}}
- */
 /** Allowed keys in a valid REWRITE_RTF message. */
 const ALLOWED_MESSAGE_KEYS = new Set(['type', 'text']);
 
 function validateMessage(message, sender) {
-  // Must originate from this extension's own content script
-  if (sender.id !== chrome.runtime.id) {
-    return { valid: false, error: 'INVALID_REQUEST' };
-  }
+  if (sender.id !== chrome.runtime.id) return { valid: false, error: 'INVALID_REQUEST' };
+  if (!sender.tab || !sender.tab.id || sender.tab.id < 0) return { valid: false, error: 'INVALID_REQUEST' };
+  if (!message || typeof message !== 'object' || message.type !== 'REWRITE_RTF') return { valid: false, error: 'INVALID_REQUEST' };
 
-  // Must come from a content script in a valid tab
-  if (!sender.tab || !sender.tab.id || sender.tab.id < 0) {
-    return { valid: false, error: 'INVALID_REQUEST' };
-  }
-
-  // Must have the correct type
-  if (!message || typeof message !== 'object' || message.type !== 'REWRITE_RTF') {
-    return { valid: false, error: 'INVALID_REQUEST' };
-  }
-
-  // Reject messages with unexpected properties (defence-in-depth)
   const keys = Object.keys(message);
-  if (keys.some((k) => !ALLOWED_MESSAGE_KEYS.has(k))) {
-    return { valid: false, error: 'INVALID_REQUEST' };
-  }
-
-  // Text must be a non-empty string
-  if (typeof message.text !== 'string' || message.text.trim().length === 0) {
-    return { valid: false, error: 'INVALID_REQUEST' };
-  }
-
-  // Enforce input size limit
-  if (message.text.length > MAX_INPUT_CHARS) {
-    return { valid: false, error: 'INPUT_TOO_LONG' };
-  }
+  if (keys.some((k) => !ALLOWED_MESSAGE_KEYS.has(k))) return { valid: false, error: 'INVALID_REQUEST' };
+  if (typeof message.text !== 'string' || message.text.trim().length === 0) return { valid: false, error: 'INVALID_REQUEST' };
+  if (message.text.length > MAX_INPUT_CHARS) return { valid: false, error: 'INPUT_TOO_LONG' };
 
   return { valid: true };
 }
 
-/* ──────────────────── Install / Update Logging ──────────────────── */
-
 chrome.runtime.onInstalled.addListener((details) => {
-  const version = chrome.runtime.getManifest().version;
   if (details.reason === 'install') {
     log({ event: 'install', action: 'installed', charCountIn: 0, charCountOut: 0 });
   } else if (details.reason === 'update') {
@@ -264,28 +115,24 @@ chrome.runtime.onInstalled.addListener((details) => {
   }
 });
 
-/* ──────────────────── Message Listener ──────────────────── */
+// Pre-warm both AI tabs on install/startup so the first request is fast
+async function preWarmTabs() {
+  try { await getGeminiTab(); } catch (e) { /* ignore */ }
+}
+
+chrome.runtime.onStartup?.addListener(() => preWarmTabs());
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Only handle REWRITE_RTF messages
   if (!message || message.type !== 'REWRITE_RTF') return false;
 
-  // Validate message schema and sender
   const validation = validateMessage(message, sender);
   if (!validation.valid) {
-    sendResponse({
-      success: false,
-      error: getSafeErrorMessage(validation.error),
-    });
+    sendResponse({ success: false, error: getSafeErrorMessage(validation.error) });
     return false;
   }
 
-  // Rate limiting check
   if (isRateLimited(sender.tab.id)) {
-    sendResponse({
-      success: false,
-      error: getSafeErrorMessage('RATE_LIMITED'),
-    });
+    sendResponse({ success: false, error: getSafeErrorMessage('RATE_LIMITED') });
     return false;
   }
 
@@ -293,47 +140,61 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const senderUrl = sender.tab?.url || sender.url || '';
   const startTime = Date.now();
 
-  // Handle the async flow
   (async () => {
     try {
-      const { apiKey, model } = await getSettings();
-      const rewritten = await rewriteWithRTF(text, apiKey, model);
+      // Primary Attempt: Gemini
+      const geminiTab = await getGeminiTab();
 
-      const latencyMs = Date.now() - startTime;
+      const geminiResult = await executeContentScript(geminiTab.id, text, 8000);
+      if (geminiResult.success) {
+        log({ event: 'use', domain: senderUrl, action: 'success', latencyMs: Date.now() - startTime, charCountIn: text.length, charCountOut: geminiResult.rewritten.length });
+        sendResponse({ success: true, rewritten: geminiResult.rewritten });
+        return;
+      }
 
-      // Log success (no raw text or API key)
-      log({
-        event: 'use',
-        domain: senderUrl,
-        action: 'success',
-        latencyMs,
-        charCountIn: text.length,
-        charCountOut: rewritten.length,
-      });
+      // If Gemini returned an error (e.g. not logged in), swallow it and try ChatGPT
+      console.warn("Gemini attempt failed, falling back to ChatGPT", geminiResult.error);
 
-      sendResponse({ success: true, rewritten });
+      // Fallback Attempt: ChatGPT
+      const chatgptTab = await getChatGPTTab();
+      const chatgptResult = await executeContentScript(chatgptTab.id, text, 50000);
+
+      if (chatgptResult.success) {
+        log({ event: 'use', domain: senderUrl, action: 'success', latencyMs: Date.now() - startTime, charCountIn: text.length, charCountOut: chatgptResult.rewritten.length });
+        sendResponse({ success: true, rewritten: chatgptResult.rewritten });
+      } else {
+        // Both failed
+        const errCode = chatgptResult?.error || 'UNKNOWN_ERROR';
+        log({ event: 'use', domain: senderUrl, action: 'failure', latencyMs: Date.now() - startTime, charCountIn: text.length, charCountOut: 0, errorCode: 'BOTH_FAILED' });
+        sendResponse({ success: false, error: "AI request failed. Ensure you are either logged into Gemini (gemini.google.com) or have internet access for ChatGPT fallback." });
+      }
+
     } catch (err) {
       const latencyMs = Date.now() - startTime;
-      const errorCode = err.message || 'UNKNOWN';
-
-      // Log failure (safe error code only)
-      log({
-        event: 'use',
-        domain: senderUrl,
-        action: 'failure',
-        latencyMs,
-        charCountIn: text.length,
-        charCountOut: 0,
-        errorCode,
-      });
-
-      sendResponse({
-        success: false,
-        error: getSafeErrorMessage(errorCode),
-      });
+      log({ event: 'use', domain: senderUrl, action: 'failure', latencyMs, charCountIn: text.length, charCountOut: 0, errorCode: 'WEB_AUTOMATION_ERR' });
+      sendResponse({ success: false, error: "Failed to connect to AI tabs." });
     }
   })();
 
-  // Return true to keep the message channel open for the async response
   return true;
 });
+
+// Helper to wrap sendMessage in a Promise
+function executeContentScript(tabId, text, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ success: false, error: 'Content script timed out' });
+    }, timeoutMs);
+
+    chrome.tabs.sendMessage(tabId, { type: 'STRUCTURE_PROMPT', text: text }, (response) => {
+      clearTimeout(timer);
+      if (chrome.runtime.lastError) {
+        resolve({ success: false, error: chrome.runtime.lastError.message });
+      } else if (response && response.success) {
+        resolve(response);
+      } else {
+        resolve({ success: false, error: response?.error || 'Unknown error from content script' });
+      }
+    });
+  });
+}
