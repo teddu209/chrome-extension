@@ -215,14 +215,28 @@ function getSafeErrorMessage(code) {
  * @param {chrome.runtime.MessageSender} sender
  * @returns {{valid: boolean, error?: string}}
  */
+/** Allowed keys in a valid REWRITE_RTF message. */
+const ALLOWED_MESSAGE_KEYS = new Set(['type', 'text']);
+
 function validateMessage(message, sender) {
+  // Must originate from this extension's own content script
+  if (sender.id !== chrome.runtime.id) {
+    return { valid: false, error: 'INVALID_REQUEST' };
+  }
+
   // Must come from a content script in a valid tab
   if (!sender.tab || !sender.tab.id || sender.tab.id < 0) {
     return { valid: false, error: 'INVALID_REQUEST' };
   }
 
   // Must have the correct type
-  if (!message || message.type !== 'REWRITE_RTF') {
+  if (!message || typeof message !== 'object' || message.type !== 'REWRITE_RTF') {
+    return { valid: false, error: 'INVALID_REQUEST' };
+  }
+
+  // Reject messages with unexpected properties (defence-in-depth)
+  const keys = Object.keys(message);
+  if (keys.some((k) => !ALLOWED_MESSAGE_KEYS.has(k))) {
     return { valid: false, error: 'INVALID_REQUEST' };
   }
 
